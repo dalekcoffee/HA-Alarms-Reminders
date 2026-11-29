@@ -652,7 +652,8 @@ async def test_heads_up_dismiss_skips_follow_up_alarm(hass, setup, freezer):
     await _at(hass, freezer, _local(22, 15, 1))
     heads_up = _heads_ups(setup)
     assert len(heads_up) == 1
-    assert heads_up[0].data["data"]["tag"] == f"alarms_reminders_{later}"
+    assert heads_up[0].data["data"]["tag"] == "alarms_reminders_alarm"
+    assert heads_up[0].data["message"].startswith("⏰ 10:20 PM alarm in 5 min")
     actions = {a["title"]: a["action"] for a in heads_up[0].data["data"]["actions"]}
     assert set(actions) == {"Dismiss", "Snooze"}
 
@@ -736,4 +737,41 @@ async def test_heads_up_sent_at_once_when_stop_is_close(hass, setup, freezer):
         await hass.async_block_till_done()
     heads_up = _heads_ups(setup)
     assert len(heads_up) == 1
-    assert always not in heads_up[0].data["data"]["tag"]
+    assert "10:04 PM" in heads_up[0].data["message"]
+    assert always in manager.items
+
+
+async def test_any_old_dismiss_stops_what_is_ringing(hass, setup, freezer):
+    """A Dismiss on an earlier alarm's heads-up stops the alarm ringing now."""
+    manager = setup["entry"].runtime_data
+    first = _add_alarm(setup, 22, 10)
+    _add_alarm(setup, 22, 12)
+    await _at(hass, freezer, _local(22, 5, 1))
+    await _at(hass, freezer, _local(22, 10, 1))
+    assert manager.ringing
+    await manager.async_stop_ringing()
+    await _at(hass, freezer, _local(22, 12, 1))
+    assert manager.ringing
+    await _answer(hass, f"ALARMS_REMINDERS_EARLY_STOP_{first}")
+    assert not manager.ringing
+    # And an old ringing notification's Stop does nothing harmful when idle.
+    await _answer(hass, "ALARMS_REMINDERS_STOP")
+    assert not manager.ringing
+    assert setup["calls"]["notify"][-1].data["message"] == "clear_notification"
+
+
+async def test_one_notification_shows_whats_next(hass, setup, freezer):
+    """Every alarm notification shares one tag; when a ring ends, a pending heads-up comes back."""
+    manager = setup["entry"].runtime_data
+    _add_alarm(setup, 22, 10)
+    nxt = _add_alarm(setup, 22, 13)
+    await _at(hass, freezer, _local(22, 10, 1))
+    assert manager.ringing
+    assert nxt in manager.heads_up_pending
+    await manager.async_stop_ringing()
+    for _ in range(3):
+        await hass.async_block_till_done()
+    sent = setup["calls"]["notify"]
+    assert {c.data["data"]["tag"] for c in sent if "tag" in c.data.get("data", {})} == {"alarms_reminders_alarm"}
+    assert sent[-1].data["data"]["title"] == "Alarm coming up"
+    assert "10:13 PM" in sent[-1].data["message"]

@@ -88,6 +88,7 @@ JUST_STOPPED_SECONDS = 20
 INTERRUPT_STATES = {"listening", "processing"}
 PHONE_STOP = "ALARMS_REMINDERS_STOP"
 PHONE_SNOOZE = "ALARMS_REMINDERS_SNOOZE"
+PHONE_TAG = "alarms_reminders_alarm"
 # Heads-up buttons end with the alarm's id.
 PHONE_EARLY_STOP = "ALARMS_REMINDERS_EARLY_STOP_"
 PHONE_EARLY_SNOOZE = "ALARMS_REMINDERS_EARLY_SNOOZE_"
@@ -128,6 +129,9 @@ class AlarmManager:
         self.heads_up_times: dict[str, datetime] = {}
         self.heads_up_pending: dict[str, datetime] = {}
         self._heads_up_sent: set[tuple[str, datetime]] = set()
+        # What the one alarm notification on the phones shows: ("heads_up" |
+        # "ringing", alarm id), or None when it's cleared.
+        self.phone_showing: tuple[str, str] | None = None
 
     # --- lifecycle --------------------------------------------------------
 
@@ -181,15 +185,40 @@ class AlarmManager:
             ring.cancel()
 
     async def _on_phone_action(self, event: Event) -> None:
+        """Any Stop or Dismiss stops whatever is ringing, from any of our notifications."""
         action = str(event.data.get("action") or "")
-        if action == PHONE_STOP:
-            await self.async_stop_ringing()
-        elif action == PHONE_SNOOZE:
-            await self.async_snooze()
-        elif action.startswith(PHONE_EARLY_STOP):
-            await self.async_skip_upcoming(action.removeprefix(PHONE_EARLY_STOP))
-        elif action.startswith(PHONE_EARLY_SNOOZE):
-            await self.async_skip_upcoming(action.removeprefix(PHONE_EARLY_SNOOZE), snooze=True)
+        stop = action == PHONE_STOP or action.startswith(PHONE_EARLY_STOP)
+        snooze = action == PHONE_SNOOZE or action.startswith(PHONE_EARLY_SNOOZE)
+        if not (stop or snooze):
+            return
+        _LOGGER.debug("Phone action %s", action)
+        if self.ringing:
+            if snooze:
+                await self.async_snooze()
+            else:
+                await self.async_stop_ringing()
+            return
+        sid = action.removeprefix(PHONE_EARLY_STOP).removeprefix(PHONE_EARLY_SNOOZE)
+        if sid in self.heads_up_pending:
+            await self.async_skip_upcoming(sid, snooze=snooze)
+            return
+        # An old notification with nothing left to do: tidy the phone.
+        old_tag = str(event.data.get("tag") or "")
+        if old_tag.startswith("alarms_reminders_") and old_tag != PHONE_TAG:
+            await self.async_phone("clear_notification", {"tag": old_tag})
+        await self.async_refresh_phone()
+
+    async def async_refresh_phone(self) -> None:
+        """Make the one alarm notification match now: ringing, next heads-up, or nothing."""
+        if self.ringing or not self.phone_targets():
+            return
+        if self.heads_up_pending:
+            sid = min(self.heads_up_pending, key=self.heads_up_pending.__getitem__)
+            if self.phone_showing != ("heads_up", sid):
+                await self._send_heads_up(sid, self.heads_up_pending[sid])
+            return
+        self.phone_showing = None
+        await self.async_phone("clear_notification", {"tag": PHONE_TAG})
 
     def phone_targets(self) -> list[str]:
         """Phones picked in the settings, or every Home Assistant app phone if none are."""
@@ -387,9 +416,7 @@ class AlarmManager:
             return
         if sent_heads_up and not self.opt(OPT_NOTIFY_ALARMS, True):
             # The ringing notification would replace the heads-up; without it, clear it.
-            self.hass.async_create_task(
-                self.async_phone("clear_notification", {"tag": phone_tag(sid)})
-            )
+            self.hass.async_create_task(self.async_refresh_phone())
         if item.kind == KIND_ALARM and self.on_vacation(now):
             _LOGGER.info("Vacation mode: not ringing %s", item.title())
             if not item.recurring:
@@ -464,6 +491,7 @@ class AlarmManager:
         if place := self.placement_for_satellite(item.satellite).area_name:
             text += f" ({place})"
         _LOGGER.debug("Heads-up for %s", item.title())
+        self.phone_showing = ("heads_up", sid)
         await self.async_phone(
             f"⏰ {text}. Dismiss it now, or it rings as usual.",
             {
@@ -522,7 +550,7 @@ class AlarmManager:
             },
         )
         self._schedule(dt_util.now())
-        await self.async_phone("clear_notification", {"tag": phone_tag(sid)})
+        await self.async_refresh_phone()
         return True
 
     def next_alarm(self, kind: str) -> tuple[str, datetime] | None:
@@ -800,8 +828,12 @@ class AlarmManager:
 
 
 def phone_tag(sid: str) -> str:
-    """Phone notification tag of an alarm (its heads-up and its ringing share it)."""
-    return f"alarms_reminders_{sid}"
+    """Phone notification tag of an alarm.
+
+    Every alarm shares one tag, so the phone only ever shows one alarm
+    notification (heads-up or ringing) and a new one replaces the old.
+    """
+    return PHONE_TAG
 
 
 def action_buttons(hass: HomeAssistant, satellite: str) -> list[str]:
@@ -893,10 +925,8 @@ class Ring:
         if reason in REAL_STOPS and not self.test:
             self.manager.note_dismissed()
         _LOGGER.debug("Alarm %s ended: %s", self.item.title(), reason)
-        if self.manager.opt(OPT_NOTIFY_ALARMS, True) and self.manager.phone_targets():
-            self.hass.async_create_task(
-                self.manager.async_phone("clear_notification", {"tag": self.tag})
-            )
+        if self.manager.phone_targets():
+            self.hass.async_create_task(self.manager.async_refresh_phone())
         self.hass.bus.async_fire(
             EVENT_STOPPED,
             {"id": self.sid, "label": self.item.label, "satellite": self.item.satellite, "reason": reason},
@@ -993,6 +1023,7 @@ class Ring:
             text += f" ({place})"
         if self.test:
             text = "Test: " + text
+        self.manager.phone_showing = ("ringing", self.sid)
         await self.manager.async_phone(
             f"⏰ Alarm ringing: {text}",
             {
